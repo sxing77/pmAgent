@@ -1,0 +1,16 @@
+schema_version: 1
+project_name: "{project_name}"
+status: clarifying
+created_at: "{created_at}"
+updated_at: "{updated_at}"
+user_name: "{user_name}"
+artifacts:
+  project_plan: ".pmmemory/project_plan.md"
+  requirements: ".pmmemory/requirements.md"
+  product_spec: ".pmmemory/product_spec.md"
+  acceptance_protocol: ".pmmemory/acceptance_protocol.md"
+  handoff_prompt: ".pmmemory/handoff_prompt.md"
+  decisions: ".pmmemory/decisions.md"
+  conversation: ".pmmemory/conversation.md"
+  lint_report: ".pmmemory/lint_report.md"
+  activity_log: ".pmmemory/activity.log"
