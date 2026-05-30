@@ -7,8 +7,12 @@ import sys
 from pathlib import Path
 
 import typer
+from rich import box
+from rich.columns import Columns
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from . import config as config_module
 from .config import ConfigError
@@ -87,13 +91,7 @@ def status(
         )
         return
 
-    _print_meta(meta)
-    table = Table(title="产物")
-    table.add_column("文件", style="cyan")
-    table.add_column("状态", style="green")
-    for key, exists in artifacts.items():
-        table.add_row(key, "exists" if exists else "missing")
-    console.print(table)
+    _print_status_dashboard(meta, artifacts)
 
 
 @app.command("export")
@@ -110,10 +108,7 @@ def export(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
 
-    console.print(f"[green]已导出 {result.target} handoff prompt[/green]")
-    console.print(f"[dim]{result.path}[/dim]")
-    for path in result.root_paths.values():
-        console.print(f"[dim]{path}[/dim]")
+    _print_export_result(result)
     if print_output:
         console.print()
         console.print(result.content)
@@ -161,10 +156,7 @@ def assess(
     except MemoryError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1) from exc
-    console.print(f"[green]需求规模评估完成：{assessment.level} / {assessment.score}[/green]")
-    console.print(f"[dim]{core.store.artifact_path('project_plan', meta)}[/dim]")
-    if assessment.should_decompose:
-        console.print("[yellow]建议先拆模块，不要一次性交付完整大需求。[/yellow]")
+    _print_assessment_result(assessment, core.store.artifact_path("project_plan", meta))
 
 
 @app.command("approve")
@@ -240,7 +232,7 @@ def config_path() -> None:
 
 
 def _print_meta(meta) -> None:
-    table = Table(title="PM Agent 任务状态")
+    table = Table(title="PM Agent 任务状态", box=box.ROUNDED)
     table.add_column("字段", style="cyan")
     table.add_column("值", style="green")
     table.add_row("project_name", meta.project_name)
@@ -249,6 +241,164 @@ def _print_meta(meta) -> None:
     table.add_row("created_at", meta.created_at)
     table.add_row("updated_at", meta.updated_at)
     console.print(table)
+
+
+def _print_welcome_panel(meta=None) -> None:
+    title = Text("PM Agent", style="bold cyan")
+    subtitle = Text("AI 开发前的需求编译器", style="white")
+    if meta:
+        body = (
+            f"[bold]项目[/bold]  {meta.project_name}\n"
+            f"[bold]状态[/bold]  {_status_label(meta.status)}\n"
+            f"[bold]建议[/bold]  {_next_step_text(meta.status)}"
+        )
+    else:
+        body = (
+            "[bold]目标[/bold]  把模糊想法澄清成开发交接包\n"
+            "[bold]原则[/bold]  先审查风险，再整理需求\n"
+            "[bold]输出[/bold]  requirements / spec / acceptance / handoff"
+        )
+    console.print(
+        Panel(
+            f"{title}\n{subtitle}\n\n{body}",
+            title="[bold]Welcome[/bold]",
+            border_style="cyan",
+            box=box.ROUNDED,
+            padding=(1, 2),
+        )
+    )
+
+
+def _print_help_panel() -> None:
+    command_table = Table.grid(padding=(0, 2))
+    command_table.add_column(style="bold cyan", no_wrap=True)
+    command_table.add_column(style="white")
+    commands = [
+        ("/status", "查看任务状态和产物进度"),
+        ("/assess", "评估需求规模并生成 project_plan.md"),
+        ("/lint", "检查并清洗 requirements.md"),
+        ("/polish", "打磨需求，生成产品规格"),
+        ("/approve", "审批需求，进入开发交接"),
+        ("/export codex", "导出给开发 Agent 的交接包"),
+        ("/logs", "查看最近活动日志"),
+        ("/exit", "退出 PM Agent"),
+    ]
+    for command, description in commands:
+        command_table.add_row(command, description)
+    console.print(
+        Panel(
+            command_table,
+            title="[bold]Command Center[/bold]",
+            border_style="bright_blue",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def _print_status_dashboard(meta, artifacts) -> None:
+    _print_welcome_panel(meta)
+    console.print(Columns([_build_stage_panel(meta.status), _build_artifact_panel(artifacts)], equal=True))
+    _print_next_step(meta)
+
+
+def _build_stage_panel(status: str) -> Panel:
+    stages = [
+        ("clarifying", "需求澄清"),
+        ("ready_for_approval", "待审批"),
+        ("approved", "已审批"),
+        ("exported", "已导出"),
+    ]
+    table = Table.grid(padding=(0, 1))
+    table.add_column(no_wrap=True)
+    table.add_column()
+    reached = True
+    for stage_status, label in stages:
+        marker = ">>" if status == stage_status else ("OK" if reached else "--")
+        style = "bold cyan" if status == stage_status else ("green" if reached else "dim")
+        table.add_row(f"[{style}]{marker}[/{style}]", f"[{style}]{label}[/{style}]")
+        if status == stage_status:
+            reached = False
+    return Panel(table, title="当前流程", border_style="cyan", box=box.ROUNDED)
+
+
+def _build_artifact_panel(artifacts) -> Panel:
+    table = Table.grid(padding=(0, 1))
+    table.add_column(no_wrap=True)
+    table.add_column()
+    display_names = {
+        "project_plan": "project_plan.md",
+        "requirements": "requirements.md",
+        "product_spec": "product_spec.md",
+        "acceptance_protocol": "acceptance_protocol.md",
+        "handoff_prompt": "handoff_prompt.md",
+        "decisions": "decisions.md",
+        "lint_report": "lint_report.md",
+    }
+    for key, filename in display_names.items():
+        exists = artifacts.get(key, False)
+        marker = "OK" if exists else "--"
+        style = "green" if exists else "dim"
+        table.add_row(f"[{style}]{marker}[/{style}]", f"[{style}]{filename}[/{style}]")
+    return Panel(table, title="产物状态", border_style="green", box=box.ROUNDED)
+
+
+def _print_export_result(result) -> None:
+    table = Table.grid(padding=(0, 1))
+    table.add_column(style="bold cyan", no_wrap=True)
+    table.add_column(style="white")
+    table.add_row("目标", result.target)
+    table.add_row("归档", result.path)
+    for key, path in result.root_paths.items():
+        table.add_row(key, path)
+    console.print(
+        Panel(
+            table,
+            title="[bold green]Export Complete[/bold green]",
+            subtitle="开发 Agent 可以直接读取根目录交接文件",
+            border_style="green",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def _print_assessment_result(assessment, path: Path) -> None:
+    table = Table.grid(padding=(0, 1))
+    table.add_column(style="bold cyan", no_wrap=True)
+    table.add_column(style="white")
+    table.add_row("规模等级", assessment.level)
+    table.add_row("复杂度分数", str(assessment.score))
+    table.add_row("是否拆解", "是" if assessment.should_decompose else "否")
+    table.add_row("输出文件", str(path))
+    message = "建议先拆模块，不要一次性交付完整大需求。" if assessment.should_decompose else "可以继续按当前需求闭环推进。"
+    console.print(
+        Panel(
+            table,
+            title="[bold cyan]Scope Assessment[/bold cyan]",
+            subtitle=message,
+            border_style="yellow" if assessment.should_decompose else "cyan",
+            box=box.ROUNDED,
+        )
+    )
+
+
+def _status_label(status: str) -> str:
+    labels = {
+        "clarifying": "需求澄清中",
+        "ready_for_approval": "待审批",
+        "approved": "已审批",
+        "exported": "已导出",
+    }
+    return labels.get(status, status)
+
+
+def _next_step_text(status: str) -> str:
+    suggestions = {
+        "clarifying": "继续补充需求，或输入 /ready 要求收敛。",
+        "ready_for_approval": "建议执行 /lint -> /polish -> /approve。",
+        "approved": "可以执行 /export codex 导出开发交接包。",
+        "exported": "已导出，开发 Agent 可读取根目录交接文件。",
+    }
+    return suggestions.get(status, "查看状态并决定下一步。")
 
 
 def _print_lint_result(result) -> None:
@@ -270,13 +420,7 @@ def _print_lint_result(result) -> None:
 
 
 def _print_next_step(meta) -> None:
-    suggestions = {
-        "clarifying": "继续回答 PM 问题，或输入 /ready 要求收敛。",
-        "ready_for_approval": "建议执行 /lint -> /polish -> /approve -> /export codex。",
-        "approved": "可以执行 /export codex 导出开发交接提示词。",
-        "exported": "已导出，可把 .pmmemory/exports 下的文件交给开发智能体。",
-    }
-    console.print(f"[dim]下一步建议：{suggestions.get(meta.status, '查看状态并决定下一步。')}[/dim]")
+    console.print(f"[dim]下一步建议：{_next_step_text(meta.status)}[/dim]")
 
 
 def _print_logs(events) -> None:
@@ -318,8 +462,8 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
     core = PMAgentCore(workspace)
     store = MemoryStore(workspace)
 
-    console.rule("[bold cyan]PM Agent")
-    console.print("[dim]输入 /exit 退出，/status 查看状态，/logs 看日志，/assess 评估规模，/lint 检查，/polish 按摩，/approve 审批，/export 导出，/ready 收敛。[/dim]")
+    _print_welcome_panel()
+    _print_help_panel()
 
     if not store.meta_path.exists():
         name = project_name.strip() or typer.prompt("项目名", default=Path.cwd().name)
@@ -337,9 +481,8 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
         _print_chat_result(result)
     else:
         try:
-            meta, _ = core.status()
-            console.print(f"[green]已载入任务：{meta.project_name}[/green] [dim]({meta.status})[/dim]")
-            _print_next_step(meta)
+            meta, artifacts = core.status()
+            _print_status_dashboard(meta, artifacts)
         except MemoryError as exc:
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(1) from exc
@@ -357,20 +500,16 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
         if command in {"/exit", "exit", "quit", "/quit"}:
             console.print("[dim]已退出 PM Agent。[/dim]")
             return
+        if command in {"/help", "help", "?"}:
+            _print_help_panel()
+            continue
         if command == "/status":
             try:
                 meta, artifacts = core.status()
             except MemoryError as exc:
                 console.print(f"[red]{exc}[/red]")
                 continue
-            _print_meta(meta)
-            table = Table(title="产物")
-            table.add_column("文件", style="cyan")
-            table.add_column("状态", style="green")
-            for key, exists in artifacts.items():
-                table.add_row(key, "exists" if exists else "missing")
-            console.print(table)
-            _print_next_step(meta)
+            _print_status_dashboard(meta, artifacts)
             continue
         if command.startswith("/logs"):
             parts = command.split()
@@ -408,10 +547,7 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
             except MemoryError as exc:
                 console.print(f"[red]{exc}[/red]")
                 continue
-            console.print(f"[green]需求规模评估完成：{assessment.level} / {assessment.score}[/green]")
-            console.print(f"[dim]{core.store.artifact_path('project_plan', meta)}[/dim]")
-            if assessment.should_decompose:
-                console.print("[yellow]建议先拆模块，不要一次性交付完整大需求。[/yellow]")
+            _print_assessment_result(assessment, core.store.artifact_path("project_plan", meta))
             continue
         if command == "/approve":
             try:
@@ -431,9 +567,7 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
             except (MemoryError, ValueError) as exc:
                 console.print(f"[red]{exc}[/red]")
                 continue
-            console.print(f"[green]已导出 {exported.target}: {exported.path}[/green]")
-            for path in exported.root_paths.values():
-                console.print(f"[dim]root copy: {path}[/dim]")
+            _print_export_result(exported)
             continue
 
         ready = command == "/ready"
