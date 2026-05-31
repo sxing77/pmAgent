@@ -7,17 +7,42 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .config import ConfigError, ProviderConfig
+from .doctor import DoctorResult, run_doctor
 from .exporter import ExportResult, export_handoff
+from .issues import (
+    from_lint_issue,
+    issue_report_markdown,
+    load_issue_queue,
+    open_blocking_issues,
+    sync_issue_queue,
+)
 from .llm_client import LLMError, OpenAICompatibleClient
 from .memory import MemoryStore, now_iso
 from .models import PMMeta
 from .pm_agent import PMAgent
 from .quality import LintResult, clean_requirements_document, lint_requirements
+from .review import ReviewResult, review_requirements
 from .scope import ScopeAssessment, assess_scope
 from .template_loader import render_template
 
 
 CONVERGENCE_MARKERS = ("够了", "可以了", "开始吧", "先这样", "就这样")
+REOPEN_MARKERS = ("修改需求", "变更需求", "调整需求", "重新打开", "重新澄清", "继续修改", "reopen")
+READONLY_QUERY_MARKERS = (
+    "还有哪些",
+    "哪些",
+    "有没有",
+    "是否还有",
+    "不确定",
+    "待确认",
+    "未解决",
+    "问题",
+    "状态",
+    "为什么",
+    "怎么",
+    "?",
+    "？",
+)
 
 
 @dataclass(frozen=True)
@@ -96,6 +121,23 @@ class PMAgentCore:
         if not user_input.strip() and not ready:
             return TaskResult(meta=meta, message="没有新的输入，状态未变化")
 
+        if meta.status in {"approved", "exported"} and not _contains_reopen_marker(user_input):
+            self.store.log("conversation", "已审批/已导出任务收到普通输入，未重新进入澄清", meta)
+            if _looks_like_readonly_query(user_input):
+                return TaskResult(
+                    meta=meta,
+                    message="已回答问题，状态未变化。",
+                    pm_output=self._answer_readonly_query(meta, user_input),
+                )
+            return TaskResult(
+                meta=meta,
+                message="需求已经审批/导出，当前没有待澄清问题。若要变更需求，请明确输入“修改需求：...”。",
+            )
+
+        if meta.status in {"approved", "exported"} and _contains_reopen_marker(user_input):
+            meta = self.store.update_status("clarifying")
+            self.store.log("status", "用户明确要求修改需求，任务重新进入澄清", meta)
+
         if user_input.strip():
             self.store.append_conversation(meta.user_name, user_input, meta)
             self.store.log("conversation", "追加用户澄清输入", meta)
@@ -142,7 +184,16 @@ class PMAgentCore:
                 requirements = cleaned
         result = lint_requirements(requirements)
         self.store.write_artifact("lint_report", result.to_markdown(), meta)
-        issue_summary = f"{len(result.issues)} 个问题，{'通过' if result.passed else '存在 error'}"
+        queue = sync_issue_queue(
+            self.store.artifact_path("issue_queue", meta),
+            [from_lint_issue(issue) for issue in result.issues],
+            managed_sources={"lint_report.md"},
+        )
+        self.store.write_artifact("issue_report", issue_report_markdown(queue), meta)
+        issue_summary = (
+            f"{len(result.issues)} 个问题，open={queue.get('open_count', 0)}，"
+            f"blocking={queue.get('blocking_open_count', 0)}，{'通过' if result.passed else '存在 error'}"
+        )
         self.store.log("lint", issue_summary, meta)
         return result
 
@@ -152,9 +203,10 @@ class PMAgentCore:
             self.store.log("approve", f"审批被拒绝：当前状态 {meta.status}", meta)
             return TaskResult(meta=meta, message=f"当前状态是 {meta.status}，还不能审批。请先生成并打磨需求文档。")
         lint_result = self.lint(fix=True)
-        blocking = [issue for issue in lint_result.issues if issue.severity == "error"]
+        queue = self.issues(include_resolved=True)
+        blocking = open_blocking_issues(queue)
         if blocking:
-            detail = "；".join(issue.message for issue in blocking[:3])
+            detail = "；".join(str(issue.get("title") or issue.get("question") or "") for issue in blocking[:3])
             self.store.log("approve", f"审批被拒绝：仍有阻断问题：{detail}", meta)
             return TaskResult(
                 meta=self.store.load_meta(),
@@ -194,6 +246,102 @@ class PMAgentCore:
         meta = self.store.load_meta()
         return self.store.activity_log(meta).tail(limit=limit)
 
+    def issues(self, include_resolved: bool = False) -> dict:
+        meta = self.store.load_meta()
+        queue = load_issue_queue(self.store.artifact_path("issue_queue", meta))
+        if include_resolved:
+            return queue
+        filtered = dict(queue)
+        filtered["issues"] = [item for item in queue.get("issues", []) if item.get("status") == "open"]
+        filtered["open_count"] = len(filtered["issues"])
+        filtered["blocking_open_count"] = sum(1 for item in filtered["issues"] if item.get("blocking"))
+        return filtered
+
+    def doctor(self) -> DoctorResult:
+        meta = self.store.load_meta()
+        result = run_doctor(self.store, meta)
+        self.store.write_artifact("doctor_report", result.report, meta)
+        queue = sync_issue_queue(
+            self.store.artifact_path("issue_queue", meta),
+            result.issues,
+            managed_sources={"doctor_report.md"},
+        )
+        self.store.write_artifact("issue_report", issue_report_markdown(queue), meta)
+        self.store.log(
+            "doctor",
+            f"{len(result.issues)} 个问题，healthy={result.healthy}，blocking={queue.get('blocking_open_count', 0)}",
+            meta,
+        )
+        return result
+
+    def review(self) -> ReviewResult:
+        meta = self.store.load_meta()
+        requirements = self.store.read_artifact("requirements", meta)
+        product_spec = self.store.read_artifact("product_spec", meta)
+        result = review_requirements(meta, requirements, product_spec)
+        self.store.write_artifact("review_report", result.report, meta)
+        queue = sync_issue_queue(
+            self.store.artifact_path("issue_queue", meta),
+            result.issues,
+            managed_sources={"review_report.md"},
+        )
+        self.store.write_artifact("issue_report", issue_report_markdown(queue), meta)
+        self.store.log(
+            "review",
+            f"{len(result.issues)} 个问题，passed={result.passed}，blocking={queue.get('blocking_open_count', 0)}",
+            meta,
+        )
+        return result
+
+    def _answer_readonly_query(self, meta: PMMeta, user_input: str) -> str:
+        requirements = self.store.read_artifact("requirements", meta)
+        decisions = self.store.read_artifact("decisions", meta)
+        queue = self.issues(include_resolved=True)
+        if _asks_about_uncertainty(user_input):
+            confirmed = _extract_confirmed_uncertainties(requirements)
+            open_items = [item for item in queue.get("issues", []) if item.get("status") == "open"]
+            blocking_items = [item for item in open_items if item.get("blocking")]
+            warning_items = [item for item in open_items if not item.get("blocking")]
+            if blocking_items:
+                lines = ["当前仍有阻断问题，状态不会改变：", ""]
+                for item in blocking_items:
+                    lines.append(f"- {item.get('target', '')}：{item.get('title', '')}")
+                    if item.get("suggestion"):
+                        lines.append(f"  建议：{item['suggestion']}")
+                lines.append("")
+                lines.append("处理完后再执行 `/polish` 或 `/approve`。")
+                return "\n".join(lines).strip() + "\n"
+            lines = [
+                "当前没有阻塞性的待确认问题，状态保持为 "
+                f"`{meta.status}`。",
+                "",
+                "你在需求文档里看到的 `PM Agent 主动暴露的不确定点`，现在更准确地说是“已识别并已确认的关键决策/风险记录”，不是仍待你回答的问题。",
+            ]
+            if confirmed:
+                lines.extend(["", "已确认的不确定点包括："])
+                lines.extend(f"- {item}" for item in confirmed)
+            if warning_items:
+                lines.extend(["", "仍有非阻断问题，可以后续优化，但不影响审批/导出："])
+                lines.extend(
+                    f"- {item.get('target', '')}：{item.get('title', '')}" for item in warning_items
+                )
+            return "\n".join(lines).strip() + "\n"
+
+        if "状态" in user_input:
+            return (
+                f"当前状态：`{meta.status}`。\n\n"
+                "如果只是查看、追问、核对文档，状态不会改变；"
+                "如果要改需求，请输入 `修改需求：...` 或使用 `/reopen ...`。\n"
+            )
+
+        return (
+            f"当前需求状态是 `{meta.status}`，这次输入被当作只读问题处理，状态不会改变。\n\n"
+            "如果你想核对未确认问题，可以问“还有哪些待确认问题”；"
+            "如果你想改需求，请输入 `修改需求：...` 或 `/reopen ...`。\n\n"
+            "当前产品决策记录摘要：\n"
+            f"{_summarize_decisions(decisions)}"
+        )
+
     def _run_pm(
         self,
         meta: PMMeta,
@@ -225,6 +373,93 @@ class PMAgentCore:
 def _contains_convergence_marker(text: str) -> bool:
     normalized = text.strip()
     return any(marker in normalized for marker in CONVERGENCE_MARKERS)
+
+
+def _contains_reopen_marker(text: str) -> bool:
+    normalized = text.strip().lower()
+    return any(marker in normalized for marker in REOPEN_MARKERS)
+
+
+def _looks_like_readonly_query(text: str) -> bool:
+    normalized = text.strip()
+    return any(marker in normalized for marker in READONLY_QUERY_MARKERS)
+
+
+def _asks_about_uncertainty(text: str) -> bool:
+    markers = ("不确定", "待确认", "未解决", "还有哪些", "哪些问题", "有没有问题", "澄清")
+    return any(marker in text for marker in markers)
+
+
+def _extract_pending_confirmations(requirements: str) -> list[str]:
+    pending: list[str] = []
+    in_pending_section = False
+    for line in requirements.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("### 待用户确认"):
+            in_pending_section = True
+            continue
+        if in_pending_section and stripped.startswith("### "):
+            break
+        if not in_pending_section:
+            continue
+        if not stripped or stripped in {"- 无", "无"}:
+            continue
+        if stripped.startswith("-"):
+            pending.append(stripped.lstrip("- ").strip())
+    return pending
+
+
+def _extract_confirmed_uncertainties(requirements: str) -> list[str]:
+    section = _section_after(requirements, "## PM Agent 主动暴露的不确定点")
+    items: list[str] = []
+    for line in section.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or "---" in stripped or "不确定点" in stripped:
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        if "已确认" in cells[2] or "全部已确认" in cells[2]:
+            items.append(f"{cells[0]}：{cells[2]}")
+    return items
+
+
+def _extract_lint_rows(lint_report: str, severity: str) -> list[str]:
+    rows: list[str] = []
+    for line in lint_report.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) < 4 or cells[0] != severity:
+            continue
+        rows.append(f"{cells[2]}，建议：{cells[3]}")
+    return rows
+
+
+def _summarize_decisions(decisions: str) -> str:
+    rows: list[str] = []
+    for line in decisions.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or "---" in stripped or "编号" in stripped:
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) >= 2 and cells[0] != "无":
+            rows.append(f"- {cells[1]}")
+        if len(rows) >= 5:
+            break
+    return "\n".join(rows) + ("\n" if rows else "- 暂无已记录决策。\n")
+
+
+def _section_after(content: str, heading: str) -> str:
+    index = content.find(heading)
+    if index < 0:
+        return ""
+    tail = content[index + len(heading) :]
+    next_index = tail.find("\n## ")
+    if next_index >= 0:
+        return tail[:next_index]
+    return tail
 
 
 def _normalize_goal(idea: str, project_name: str) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict
 
 from .memory import MemoryStore
@@ -84,6 +85,17 @@ def export_handoff(store: MemoryStore, target: str = "generic", force: bool = Fa
         acceptance_protocol=acceptance_protocol,
         handoff_prompt=content,
     )
+    _verify_root_handoff_files(
+        root_paths,
+        {
+            "project_plan": project_plan,
+            "requirements": requirements,
+            "product_spec": product_spec,
+            "acceptance_protocol": acceptance_protocol,
+            "handoff_prompt": content,
+            "target_handoff": content,
+        },
+    )
     root_export_path = store.resolve_workspace_path(f"handoff_{normalized}.md")
 
     meta.status = "exported"
@@ -123,6 +135,17 @@ def _write_root_handoff_files(
         path.write_text((body or "").rstrip() + "\n", encoding="utf-8")
         written[key] = str(path)
     return written
+
+
+def _verify_root_handoff_files(paths: Dict[str, str], expected: Dict[str, str]) -> None:
+    for key, path_text in paths.items():
+        target = Path(path_text)
+        if not target.exists():
+            raise ValueError(f"导出失败，缺少根目录文件：{target}")
+        actual = target.read_text(encoding="utf-8").strip()
+        expected_text = (expected.get(key) or "").strip()
+        if actual != expected_text:
+            raise ValueError(f"导出失败，根目录文件不一致：{target}")
 
 
 def _build_acceptance_protocol(project_name: str, requirements: str, product_spec: str) -> str:

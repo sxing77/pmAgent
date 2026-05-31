@@ -187,6 +187,46 @@ def logs(
     _print_logs(events)
 
 
+@app.command("issues")
+def issues(
+    workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="工作区目录"),
+    include_resolved: bool = typer.Option(False, "--all", help="显示已解决问题"),
+) -> None:
+    """Show persistent PM issue queue."""
+    try:
+        queue = PMAgentCore(workspace).issues(include_resolved=include_resolved)
+    except MemoryError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    _print_issue_queue(queue)
+
+
+@app.command("doctor")
+def doctor(
+    workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="工作区目录"),
+) -> None:
+    """Check PM Agent workspace health."""
+    try:
+        result = PMAgentCore(workspace).doctor()
+    except MemoryError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    _print_doctor_result(result)
+
+
+@app.command("review")
+def review(
+    workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="工作区目录"),
+) -> None:
+    """Review product readiness and sync review issues."""
+    try:
+        result = PMAgentCore(workspace).review()
+    except MemoryError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+    _print_review_result(result)
+
+
 @app.command("chat")
 def chat(
     workspace: Path = typer.Option(Path("."), "--workspace", "-w", help="工作区目录"),
@@ -278,8 +318,12 @@ def _print_help_panel() -> None:
         ("/assess", "评估需求规模并生成 project_plan.md"),
         ("/lint", "检查并清洗 requirements.md"),
         ("/polish", "打磨需求，生成产品规格"),
+        ("/review", "独立审查需求质量"),
+        ("/issues", "查看唯一问题队列"),
+        ("/doctor", "检查状态与导出一致性"),
         ("/approve", "审批需求，进入开发交接"),
         ("/export codex", "导出给开发 Agent 的交接包"),
+        ("/reopen", "已审批后重新打开需求变更"),
         ("/logs", "查看最近活动日志"),
         ("/exit", "退出 PM Agent"),
     ]
@@ -333,6 +377,10 @@ def _build_artifact_panel(artifacts) -> Panel:
         "handoff_prompt": "handoff_prompt.md",
         "decisions": "decisions.md",
         "lint_report": "lint_report.md",
+        "issue_queue": "issues.yaml",
+        "issue_report": "issues_report.md",
+        "doctor_report": "doctor_report.md",
+        "review_report": "review_report.md",
     }
     for key, filename in display_names.items():
         exists = artifacts.get(key, False)
@@ -416,6 +464,77 @@ def _print_lint_result(result) -> None:
     table.add_column("建议", style="green")
     for issue in result.issues:
         table.add_row(issue.severity, issue.code, issue.message, issue.suggestion)
+    console.print(table)
+
+
+def _print_issue_queue(queue) -> None:
+    items = queue.get("issues", [])
+    title = (
+        f"Issues: {queue.get('open_count', 0)} open / "
+        f"{queue.get('blocking_open_count', 0)} blocking / "
+        f"{queue.get('resolved_count', 0)} resolved"
+    )
+    if not items:
+        console.print(Panel("[green]当前没有 open 问题。[/green]", title=title, border_style="green", box=box.ROUNDED))
+        return
+    table = Table(title=title, box=box.ROUNDED)
+    table.add_column("状态", style="cyan")
+    table.add_column("阻断", style="red")
+    table.add_column("代码", style="magenta")
+    table.add_column("目标", style="yellow")
+    table.add_column("问题", style="white")
+    table.add_column("建议", style="green")
+    for item in items:
+        table.add_row(
+            str(item.get("status") or ""),
+            "是" if item.get("blocking") else "否",
+            str(item.get("code") or ""),
+            str(item.get("target") or ""),
+            str(item.get("title") or item.get("question") or ""),
+            str(item.get("suggestion") or ""),
+        )
+    console.print(table)
+
+
+def _print_doctor_result(result) -> None:
+    if result.healthy and not result.issues:
+        console.print("[green]PM Doctor: healthy[/green]")
+    elif result.healthy:
+        console.print("[yellow]PM Doctor: attention needed[/yellow]")
+    else:
+        console.print("[red]PM Doctor: unhealthy[/red]")
+    if not result.issues:
+        console.print("[dim]未发现状态、问题队列或导出一致性异常。[/dim]")
+        return
+    table = Table(title="Doctor Issues", box=box.ROUNDED)
+    table.add_column("级别", style="cyan")
+    table.add_column("代码", style="magenta")
+    table.add_column("目标", style="yellow")
+    table.add_column("问题", style="white")
+    table.add_column("建议", style="green")
+    for issue in result.issues:
+        table.add_row(issue.severity, issue.code, issue.target, issue.title, issue.suggestion)
+    console.print(table)
+
+
+def _print_review_result(result) -> None:
+    if result.passed and not result.issues:
+        console.print("[green]PM Review: passed[/green]")
+    elif result.passed:
+        console.print("[yellow]PM Review: passed with warnings[/yellow]")
+    else:
+        console.print("[red]PM Review: needs work[/red]")
+    if not result.issues:
+        console.print("[dim]未发现阻断性产品审查问题。[/dim]")
+        return
+    table = Table(title="Review Issues", box=box.ROUNDED)
+    table.add_column("级别", style="cyan")
+    table.add_column("代码", style="magenta")
+    table.add_column("目标", style="yellow")
+    table.add_column("问题", style="white")
+    table.add_column("建议", style="green")
+    for issue in result.issues:
+        table.add_row(issue.severity, issue.code, issue.target, issue.title, issue.suggestion)
     console.print(table)
 
 
@@ -540,6 +659,31 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
             _print_pm_output(result.pm_output)
             _print_meta(result.meta)
             continue
+        if command.startswith("/issues"):
+            include_resolved = "--all" in command.split()
+            try:
+                queue = core.issues(include_resolved=include_resolved)
+            except MemoryError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+            _print_issue_queue(queue)
+            continue
+        if command == "/doctor":
+            try:
+                result = core.doctor()
+            except MemoryError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+            _print_doctor_result(result)
+            continue
+        if command == "/review":
+            try:
+                result = core.review()
+            except MemoryError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+            _print_review_result(result)
+            continue
         if command == "/assess":
             try:
                 assessment = core.assess()
@@ -569,6 +713,20 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
                 continue
             _print_export_result(exported)
             continue
+        if command.startswith("/reopen"):
+            reason = command.removeprefix("/reopen").strip()
+            user_input = f"修改需求：{reason or '用户要求重新打开需求。'}"
+            console.print()
+            console.print("[bold cyan]PM Agent[/bold cyan]")
+            result = core.resume(
+                user_input,
+                ready=False,
+                use_llm=True,
+                on_token=_stream_token,
+            )
+            console.print()
+            _print_chat_result(result)
+            continue
 
         ready = command == "/ready"
         latest_input = "可以了，请输出完整 requirements.md。" if ready else user_input
@@ -587,6 +745,9 @@ def run_chat(workspace: Path = Path("."), project_name: str = "", user_name: str
 def _print_chat_result(result) -> None:
     if not result.pm_output.strip():
         console.print(f"[yellow]{result.message}[/yellow]")
+    elif result.message == "已回答问题，状态未变化。":
+        _print_pm_output(result.pm_output)
+        console.print(f"[dim]{result.message}[/dim]")
     elif result.message:
         console.print(f"\n[dim]{result.message}[/dim]")
     if result.meta.status == "ready_for_approval":

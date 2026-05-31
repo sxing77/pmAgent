@@ -136,10 +136,19 @@ MVP 阶段只需要 4 个状态：
 ```text
 .pmmemory/
 ├── meta.yaml
+├── project_plan.md
 ├── requirements.md
+├── product_spec.md
+├── acceptance_protocol.md
 ├── handoff_prompt.md
 ├── decisions.md
-└── conversation.md
+├── conversation.md
+├── lint_report.md
+├── issues.yaml
+├── issues_report.md
+├── doctor_report.md
+├── review_report.md
+└── activity.log
 ```
 
 ## 10. 继承点与变化
@@ -158,4 +167,7 @@ MVP 阶段只需要 4 个状态：
 - 下游不再默认是 Coder Agent，而是任意开发型 AI。
 - 新增 `handoff_prompt.md` 作为核心交接产物。
 - 记忆目录从 `.afmemory/` 改为 `.pmmemory/`。
+- 新增 `issues.yaml` 作为唯一可信的问题状态源，避免从历史对话和需求文档标题误判未解决问题。
+- 新增 `doctor_report.md`，用于检查状态、问题队列、模板残留和导出一致性。
+- 新增 `review_report.md`，把“改文档”和“审文档”拆开，避免 polish 自审自圆。
 - 项目主线从“多 Agent 研发流水线”收敛为“需求澄清与交接”。

@@ -13,4 +13,8 @@ artifacts:
   decisions: ".pmmemory/decisions.md"
   conversation: ".pmmemory/conversation.md"
   lint_report: ".pmmemory/lint_report.md"
+  issue_queue: ".pmmemory/issues.yaml"
+  issue_report: ".pmmemory/issues_report.md"
+  doctor_report: ".pmmemory/doctor_report.md"
+  review_report: ".pmmemory/review_report.md"
   activity_log: ".pmmemory/activity.log"

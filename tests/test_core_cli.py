@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
 from typer.testing import CliRunner
 
 from pm_agent.config import ProviderConfig
@@ -180,6 +181,24 @@ class CoreTest(unittest.TestCase):
             events = core.logs()
             self.assertTrue(any(event.action == "export" for event in events))
 
+    def test_resume_after_export_does_not_reopen_without_explicit_change(self):
+        client = FakeClient(["不应该被调用"])
+        provider = ProviderConfig(api_key="sk-test", base_url="https://example.test/v1", model="mock")
+        with tempfile.TemporaryDirectory() as tmp:
+            core = PMAgentCore(tmp, llm_client=client, provider=provider)
+            core.new_task("demo", "做一个工具", user_name="cc", use_llm=False)
+            core.resume("够了", use_llm=False)
+            core.export("codex", force=True)
+
+            result = core.resume("还有哪些问题需要澄清", use_llm=True)
+
+            self.assertEqual(result.meta.status, "exported")
+            self.assertIn("状态未变化", result.message)
+            self.assertIn("当前没有阻塞性的待确认问题", result.pm_output)
+            self.assertEqual(len(client.calls), 0)
+            conversation = (Path(tmp) / ".pmmemory" / "conversation.md").read_text(encoding="utf-8")
+            self.assertNotIn("还有哪些问题需要澄清", conversation)
+
     def test_approve_blocks_unresolved_decisions(self):
         with tempfile.TemporaryDirectory() as tmp:
             core = PMAgentCore(tmp)
@@ -224,6 +243,127 @@ class CoreTest(unittest.TestCase):
 
             self.assertNotEqual(result.meta.status, "approved")
             self.assertIn("审批被拒绝", result.message)
+            queue = yaml.safe_load((Path(tmp) / ".pmmemory" / "issues.yaml").read_text(encoding="utf-8"))
+            self.assertGreater(queue["blocking_open_count"], 0)
+
+    def test_lint_syncs_issue_queue_and_resolves_fixed_issues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core = PMAgentCore(tmp)
+            core.new_task("demo", "做一个工具", user_name="cc", use_llm=False)
+            req_path = Path(tmp) / ".pmmemory" / "requirements.md"
+            req_path.write_text(
+                """# 需求文档：demo
+
+## 一句话目标
+做一个工具
+
+## 输入
+- 数据来源：用户输入
+
+## 输出
+- 产物形态：本地工具
+
+## 范围
+
+### 做什么
+- 做核心功能
+
+### 不做什么
+- 不做云同步
+
+## 验收标准
+- [ ] 可完成核心功能
+
+## 决策状态
+
+### 已确认决策
+- 本地单用户
+
+### 待用户确认
+- 删除策略未明确
+
+## 对话历史摘要
+- 用户提出想法
+""",
+                encoding="utf-8",
+            )
+
+            first = core.lint()
+            first_queue = yaml.safe_load((Path(tmp) / ".pmmemory" / "issues.yaml").read_text(encoding="utf-8"))
+
+            self.assertFalse(first.passed)
+            self.assertGreater(first_queue["blocking_open_count"], 0)
+
+            req_path.write_text(
+                req_path.read_text(encoding="utf-8").replace("- 删除策略未明确", "- 无"),
+                encoding="utf-8",
+            )
+            second = core.lint()
+            second_queue = yaml.safe_load((Path(tmp) / ".pmmemory" / "issues.yaml").read_text(encoding="utf-8"))
+
+            self.assertTrue(second.passed)
+            self.assertEqual(second_queue["blocking_open_count"], 0)
+            self.assertGreater(second_queue["resolved_count"], 0)
+
+    def test_doctor_detects_stale_root_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core = PMAgentCore(tmp)
+            core.new_task("demo", "做一个工具", user_name="cc", use_llm=False)
+            core.resume("够了", use_llm=False)
+            core.lint()
+            core.export("codex", force=True)
+            root_requirements = Path(tmp) / "requirements.md"
+            root_requirements.write_text(root_requirements.read_text(encoding="utf-8") + "\n旧文件污染\n", encoding="utf-8")
+
+            result = core.doctor()
+
+            self.assertTrue(any(issue.code == "DOCTOR_ROOT_EXPORT_STALE" for issue in result.issues))
+            self.assertTrue((Path(tmp) / ".pmmemory" / "doctor_report.md").exists())
+            queue = yaml.safe_load((Path(tmp) / ".pmmemory" / "issues.yaml").read_text(encoding="utf-8"))
+            self.assertTrue(any(item["source"] == "doctor_report.md" for item in queue["issues"]))
+
+    def test_review_syncs_product_review_issues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core = PMAgentCore(tmp)
+            core.new_task("demo", "做一个工具", user_name="cc", use_llm=False)
+            req_path = Path(tmp) / ".pmmemory" / "requirements.md"
+            req_path.write_text(
+                """# 需求文档：demo
+
+## 一句话目标
+做一个工具
+
+## 输入
+- 数据来源：用户输入
+
+## 输出
+- 产物形态：本地工具
+
+## 范围
+
+### 做什么
+- 做核心功能
+
+### 不做什么
+- 不做云同步
+
+## 验收标准
+- [ ] 可完成核心功能
+
+## 对话历史摘要
+- 用户提出想法
+""",
+                encoding="utf-8",
+            )
+
+            result = core.review()
+
+            self.assertFalse(result.passed)
+            self.assertTrue(any(issue.code == "REVIEW_TOO_FEW_ACCEPTANCE_CHECKS" for issue in result.issues))
+            self.assertTrue((Path(tmp) / ".pmmemory" / "review_report.md").exists())
+            queue = yaml.safe_load((Path(tmp) / ".pmmemory" / "issues.yaml").read_text(encoding="utf-8"))
+            self.assertGreater(queue["blocking_open_count"], 0)
+            self.assertTrue(any(item["source"] == "review_report.md" for item in queue["issues"]))
 
     def test_lint_blocks_product_decision_delegated_to_developer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -529,6 +669,14 @@ class CLITest(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertTrue((Path(tmp) / ".pmmemory" / "project_plan.md").exists())
 
+            result = runner.invoke(app, ["lint", "--workspace", tmp])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertTrue((Path(tmp) / ".pmmemory" / "issues.yaml").exists())
+            self.assertTrue((Path(tmp) / ".pmmemory" / "issues_report.md").exists())
+
+            result = runner.invoke(app, ["issues", "--workspace", tmp])
+            self.assertEqual(result.exit_code, 0, result.output)
+
             result = runner.invoke(app, ["export", "--workspace", tmp, "--target", "claude", "--force"])
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertTrue((Path(tmp) / ".pmmemory" / "exports" / "claude.md").exists())
@@ -538,6 +686,14 @@ class CLITest(unittest.TestCase):
             self.assertTrue((Path(tmp) / "acceptance_protocol.md").exists())
             self.assertTrue((Path(tmp) / "handoff_prompt.md").exists())
             self.assertTrue((Path(tmp) / "handoff_claude.md").exists())
+
+            result = runner.invoke(app, ["doctor", "--workspace", tmp])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertTrue((Path(tmp) / ".pmmemory" / "doctor_report.md").exists())
+
+            result = runner.invoke(app, ["review", "--workspace", tmp])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertTrue((Path(tmp) / ".pmmemory" / "review_report.md").exists())
 
             result = runner.invoke(app, ["logs", "--workspace", tmp])
             self.assertEqual(result.exit_code, 0, result.output)

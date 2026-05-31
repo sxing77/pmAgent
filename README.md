@@ -112,6 +112,9 @@ pm
 pm
 /assess
 /lint
+/issues
+/doctor
+/review
 /polish
 /approve
 /export codex
@@ -140,6 +143,9 @@ handoff_codex.md
 | `/logs` | 查看最近活动日志 |
 | `/assess` | 评估需求规模，生成 `project_plan.md` |
 | `/lint` | 本地规则检查并清洗 `requirements.md` |
+| `/issues` | 查看当前唯一问题队列 |
+| `/doctor` | 检查状态、问题队列和导出文件一致性 |
+| `/review` | 独立审查需求质量，并同步产品审查问题 |
 | `/polish` | 使用 LLM 打磨需求，生成产品规格与决策记录 |
 | `/approve` | 审批当前需求，确认可以交付开发 |
 | `/ready` | 要求 PM Agent 收敛并输出完整需求文档 |
@@ -156,6 +162,9 @@ python -m pm_agent new --name "记账工具" --idea "我想做一个本地记账
 python -m pm_agent resume --input "先做本地单用户，可以了"
 python -m pm_agent assess
 python -m pm_agent lint --fix
+python -m pm_agent issues
+python -m pm_agent doctor
+python -m pm_agent review
 python -m pm_agent polish
 python -m pm_agent approve
 python -m pm_agent export --target codex
@@ -198,6 +207,10 @@ PM Agent 会在工作目录下创建 `.pmmemory/`：
   decisions.md
   conversation.md
   lint_report.md
+  issues.yaml
+  issues_report.md
+  doctor_report.md
+  review_report.md
   activity.log
   exports/
     codex.md
@@ -209,6 +222,10 @@ PM Agent 会在工作目录下创建 `.pmmemory/`：
 - `conversation.md`：需求澄清对话摘要
 - `decisions.md`：已确认产品决策与待确认假设
 - `lint_report.md`：需求质量检查报告
+- `issues.yaml`：机器可读的问题状态源，`open_count` 和 `blocking_open_count` 以它为准
+- `issues_report.md`：给人看的问题队列报告，由 `issues.yaml` 生成
+- `doctor_report.md`：工作区健康检查报告，检查状态、队列、模板残留和导出一致性
+- `review_report.md`：独立产品审查报告，检查验收质量、范围边界、异常反馈和交接风险
 - `activity.log`：各环节活动日志
 - `exports/{target}.md`：面向指定开发 Agent 的归档交接包
 
@@ -240,6 +257,14 @@ PM Agent 会在工作目录下创建 `.pmmemory/`：
 
 ## 审批规则
 
+PM Agent 使用 `.pmmemory/issues.yaml` 作为唯一可信的问题状态源。`lint` 会把发现的问题同步到问题队列：
+
+- 当前仍存在的问题标记为 `open`
+- 已修复且不再出现的问题标记为 `resolved`
+- `blocking_open_count > 0` 时，`approve` 会拒绝审批
+- warning 会记录在队列中，但不阻断审批
+- 用户问“还有哪些问题/不确定点”时，优先读取 `issues.yaml`
+
 交付开发前，PM Agent 会尽量阻断以下问题：
 
 - 仍存在 `未明确`、`待确认`、`待用户确认` 等未解决标记
@@ -250,6 +275,30 @@ PM Agent 会在工作目录下创建 `.pmmemory/`：
 示例：分页方式、删除策略、富文本能力、端口冲突体验、主题偏好是否持久化，这些会影响用户体验或验收，应该由 PM 与用户确认。
 
 示例：具体前端框架、具体后端语言、具体 CSS 实现方式、具体数据库访问库，这些属于纯实现路径，可以交给开发决定，但必须保留产品约束。
+
+## 健康检查
+
+`doctor` 用来检查 PM Agent 工作区是否处于一致状态：
+
+- `meta.status` 是否和问题队列一致
+- 已审批/已导出状态下是否仍有 blocking issues
+- `.pmmemory` 关键产物是否缺失
+- `decisions.md` 是否仍像初始模板
+- `lint_report.md` / `issues.yaml` 是否早于 `requirements.md`
+- 根目录交接文件是否和 `.pmmemory` 中的源文件一致
+
+运行：
+
+```powershell
+python -m pm_agent doctor
+```
+
+doctor 发现的问题会写入：
+
+```text
+.pmmemory/doctor_report.md
+.pmmemory/issues.yaml
+```
 
 ## 开发与测试
 
